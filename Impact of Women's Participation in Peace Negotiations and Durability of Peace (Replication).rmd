@@ -1,0 +1,1240 @@
+---
+title: "Impact of Women's Participation in Peace Negotiations and Durability of Peace [Matching Replication]"
+---
+
+## Initial Data Preparation
+
+```{r}
+raw_data <- read.csv("https://tinyurl.com/4736xjmw")
+
+library(dplyr)
+
+# Collapse the dataset to one observation per agreement (cas_id)
+# We keep the row with the latest 'year' to capture the final outcome.
+data <- raw_data %>%
+  group_by(cas_id) %>%
+  slice_max(order_by = year, n = 1) %>% # Selects the row with the highest year
+  ungroup()
+
+# ============ PREP VARIABLES IN ORIGINAL DATA =================
+data$start_date_obj <- as.Date(data$strt_pa)
+data$end_date_obj   <- as.Date(data$nd_pa)
+data$start_date_num <- as.numeric(data$start_date_obj)
+data$weeks_of_peace <- as.numeric(difftime(data$end_date_obj, data$start_date_obj, units = "weeks"))
+data$days_of_peace  <- as.numeric(data$end_date_obj - data$start_date_obj)
+
+# Check the new dimensions
+str(data)
+```
+
+## Hypothesis 1: Women participation impacts peace durability
+
+```{r, Model H1: Data Prep}
+
+# ===== CLEANING: Remove NAs from ALL necessary variables ====
+
+# Define variables of interest
+
+pretreatment_covariates <- c("con_dur", "con_int", "con_iss", "war_par", "gdp", "dem", "hum_rig", "fem_com", "lef_ide", "fem_leg", "start_date_num")
+
+treatnent_var <- c("fem_sig")
+outcome_vars <- c("days_of_peace", "pc_nd")
+
+cleaning_vars <- c(treatnent_var, outcome_vars, pretreatment_covariates) # This list includes Y, Tr, and X. We use it ONLY for na.omit.
+
+# Check which columns contain missing values
+colSums(is.na(data[, cleaning_vars])) 
+
+# Clean the data to enable genetic matching (cannot have NAs)
+df_clean_H1 <- na.omit(data[, c("cas_id", cleaning_vars)])
+df_clean_H1
+
+cat("Number of control/treatment units in sample (before cleaning):")
+table(data$fem_sig)
+
+cat("Number of control/treatment units in sample (after cleaning):")
+table(df_clean_H1$fem_sig)
+```
+
+```{r, Model H1: Genetic Matching}
+library(rgenoud)
+library(Matching)
+
+set.seed(123)
+
+# ====== DEFINE MATCHING OBJECTS ======
+
+# Treatment 
+Tr <- df_clean_H1$fem_sig
+
+# Matching Matrix (X): ONLY contains pre-treatment covariates.
+matching_vars <- pretreatment_covariates
+X <- df_clean_H1[, matching_vars]
+# Do not use outcome observations until matching is complete
+
+
+# PREPARE CALIPER (for start_date_num)
+# Calculate caliper value for start_date_num
+desired_window_days <- 180
+sd_date <- sd(df_clean_H1$start_date_num)
+caliper_value <- desired_window_days / sd_date
+
+# Create Caliper Vector
+# We need a vector of Infs matching the number of columns in X
+caliper_vec <- rep(Inf, ncol(X))
+
+# Apply restriction ONLY to the start date column
+date_index <- which(colnames(X) == "start_date_num")
+caliper_vec[date_index] <- caliper_value
+
+# ========== RUN GENMATCH ==============
+genout_H1 <- GenMatch(Tr = Tr, X = X, BalanceMatrix = X, 
+                   caliper = caliper_vec,
+                   estimand = "ATT", pop.size = 5000, 
+                   print.level = 0)
+
+# ========== RUN MATCH ==============
+
+m_out_H1 <- Match(Tr = Tr, X = X, Weight.matrix = genout_H1, 
+               caliper = caliper_vec, 
+               estimand = "ATT")
+
+# ===== Report on matching summary ======
+
+# Count how many times each treated unit appears in the match list
+matches_per_treated <- table(m_out_H1$index.treated)
+
+# Check the distribution (e.g., how many got 1 match, how many got 2, etc.)
+table(matches_per_treated)
+
+# Total treated units in original data
+total_treated <- sum(Tr)
+
+# Total treated units that successfully found a match
+matched_treated <- length(unique(m_out_H1$index.treated))
+
+cat("Original Treated:", total_treated, "\n")
+cat("Matched Treated: ", matched_treated, "\n")
+cat("Dropped:         ", total_treated - matched_treated, "\n")
+```
+
+```{r, Model H1: Genetic Matching Results}
+# ===== Report Balance and Lowest P-Value ======
+set.seed(123)
+# treatment indicator is the dependent variable, check balance for all covariates
+mb_formula_H1 <- fem_sig ~ con_dur + con_int + con_iss +  war_par + gdp + dem + hum_rig + fem_leg + fem_com + lef_ide + start_date_num
+
+MatchBalance(mb_formula_H1, data = df_clean_H1, match.out = m_out_H1, nboots = 500)
+```
+
+```{r, Model H1: Love Plots}
+#install.packages("cobalt")
+library(cobalt)
+
+love.plot(mb_formula_H1, 
+          data = df_clean_H1, 
+          weights = m_out_H1, # Use the match object as the source of weights
+          binary = "std",
+          thresholds = c(m = .25),
+          alpha = 0.7,
+          title = "Covariate Balance (SMD)",
+          grid = TRUE)
+
+love.plot(mb_formula_H1, 
+          data = df_clean_H1, 
+          weights = m_out_H1, # Use the match object as the source of weights
+          stats = "ks.statistics", # Change to KS statistics
+          binary = "std",
+          thresholds = c(ks = 0.1), 
+          alpha = 0.7,
+          grid = TRUE,
+          title = "Covariate Balance (KS Statistics)")
+```
+
+```{r, Model H1: Covariate Distributional Balance}
+library(ggplot2)
+library(gridExtra) # Required for arranging plots
+
+# Panel A: Good Balance (Continuous - ECDF)
+p1 <- bal.plot(m_out_H1, treat = Tr, covs = X, 
+               var.name = "start_date_num", type = "ecdf") + 
+      ggtitle("A. Good Balance: Start Date")
+
+# Panel B: Poor Balance (Continuous - ECDF)
+p2 <- bal.plot(m_out_H1, treat = Tr, covs = X, 
+               var.name = "gdp", type = "ecdf") + 
+      ggtitle("B. Poor Balance: GDP")
+
+# Panel C: Good Balance (Discrete - Histogram)
+p3 <- bal.plot(m_out_H1, treat = Tr, covs = X, 
+               var.name = "dem", type = "histogram") + 
+      ggtitle("C. Good Balance: Democracy")
+
+# Panel D: Poor Balance (Discrete - Histogram)
+p4 <- bal.plot(m_out_H1, treat = Tr, covs = X, 
+               var.name = "hum_rig", type = "histogram") + 
+      ggtitle("D. Poor Balance: Human Rights")
+
+# Arrange plots into a 2x2 grid
+grid.arrange(p1, p2, p3, p4, nrow = 2)
+```
+
+```{r, Model H1: Check Balance Summary}
+bal.tab(mb_formula_H1, 
+        data = df_clean_H1, 
+        weights = m_out_H1, # Use the match object as the source of weights
+        estimand = "ATT",
+        binary = "std",      # <--- Forces binary vars to use SMD
+        continuous = "std",  # <--- Forces continuous vars (default) to use SMD
+        un = TRUE,
+        stats = c("m", "v", "ks"),   # Mean diffs, Variance ratios, KS stats
+        thresholds = c(m = 0.25, ks = 0.1))
+```
+
+```{r, Function for MatchBalance P-value Table}
+library(Matching)
+
+get_balance_table <- function(formula, data, match_out, nboots = 500) {
+  
+  # 1. Run MatchBalance
+  mb <- MatchBalance(formula, data = data, match.out = match_out, nboots = nboots, print.level = 0)
+  
+  # 2. Define the "Nested" Null Coalescing Operator 
+  #    (This allows us to chain checks: "Try A, if NULL try B, if NULL try C")
+  `%||%` <- function(a, b) if (is.null(a)) b else a
+
+  # 3. Define the Extractors
+  #    T-Test: Simple check
+  get_tt <- function(x) x$tt$p.value %||% NA
+  
+  #    KS-Test: The "Nested" Approach
+  #    1. Try nested bootstrap (x$ks$ks.boot.pvalue) <--- PRIORITY
+  #    2. Try top-level bootstrap (x$ks.boot.pvalue)
+  #    3. Try standard KS (x$ks$p.value)
+  get_ks <- function(x) x$ks$ks.boot.pvalue %||% x$ks.boot.pvalue %||% x$ks$p.value %||% NA
+
+  # 4. Extract efficiently with sapply
+  idx <- seq_along(mb$AfterMatching)
+  vars <- all.vars(formula)[-1]
+  final_names <- if(length(vars) == length(idx)) vars else paste0("Var_", idx)
+
+  df <- data.frame(
+    Variable  = final_names,
+    Pre_T_P   = round(sapply(idx, function(i) get_tt(mb$BeforeMatching[[i]])), 3),
+    Post_T_P  = round(sapply(idx, function(i) get_tt(mb$AfterMatching[[i]])), 3),
+    Pre_KS_P  = round(sapply(idx, function(i) get_ks(mb$BeforeMatching[[i]])), 3),
+    Post_KS_P = round(sapply(idx, function(i) get_ks(mb$AfterMatching[[i]])), 3)
+  )
+  
+  # 5. Status: Pass if (KS is NA or >0.05) AND (T-test > 0.05)
+  df$Status <- ifelse((is.na(df$Post_KS_P) | df$Post_KS_P > 0.1) & df$Post_T_P > 0.1, "PASS", "FAIL")
+  
+  return(df)
+}
+```
+
+```{r, Model H1: MatchBalance p-values}
+set.seed(123)
+# --- Call Function ---
+balance_table_H1 <- get_balance_table(
+  formula = mb_formula_H1, 
+  data = df_clean_H1, 
+  match_out = m_out_H1, 
+  nboots = 500
+)
+
+balance_table_H1
+```
+
+### Hypothesis 1A: fem-sig on days_of_peace (peace duration)
+
+```{r, Model H1A: Treatment effect estimate}
+# Include outcome variable for effect estimate
+Y  <- df_clean_H1$days_of_peace
+m_out_H1A <- Match(Y = Y, Tr = Tr, X = X, Weight.matrix = genout_H1, 
+               caliper = caliper_vec, 
+               estimand = "ATT")
+
+# ===== Estimate Treatment Effect, SE, and CI ======
+summary(m_out_H1A)
+
+ATT_est <- m_out_H1A$est
+ATT_se <- m_out_H1A$se
+
+#----- Get Confidence Intervals ------
+# CI bounds given by point estimate +/- margin of error
+# CV for 95% interval is 1.96
+ci_lower95 <- ATT_est - 1.96 * ATT_se
+ci_upper95 <- ATT_est + 1.96 * ATT_se
+# CV for 99% interval is 2.576
+ci_lower99 <- ATT_est - 2.576 * ATT_se
+ci_upper99 <- ATT_est + 2.576 * ATT_se
+
+print(paste("Estimated ATT:", round(ATT_est, 2)))
+print(paste("Standard Error:", round(ATT_se, 2)))
+print(paste("95% CI: [", round(ci_lower95, 3), ",", round(ci_upper95, 3), "]"))
+print(paste("99% CI: [", round(ci_lower99, 3), ",", round(ci_upper99, 3), "]"))
+```
+
+### Hypothesis 1B: fem-sig on pc_nd (peace ends and conflict resumes)
+
+```{r, Model H1B: Treatment effect estimate}
+# Outcome
+Y  <- df_clean_H1$pc_nd
+m_out_H1B <- Match(Y = Y, Tr = Tr, X = X, Weight.matrix = genout_H1, 
+               caliper = caliper_vec, 
+               estimand = "ATT")
+
+# ===== Estimate Treatment Effect, SE, and CI ======
+
+summary(m_out_H1B)
+
+ATT_est <- m_out_H1B$est
+ATT_se <- m_out_H1B$se
+
+#----- Get Confidence Intervals ------
+# CI bounds given by point estimate +/- margin of error
+# CV for 95% interval is 1.96
+ci_lower95 <- ATT_est - 1.96 * ATT_se
+ci_upper95 <- ATT_est + 1.96 * ATT_se
+# CV for 99% interval is 2.576
+ci_lower99 <- ATT_est - 2.576 * ATT_se
+ci_upper99 <- ATT_est + 2.576 * ATT_se
+
+print(paste("Estimated ATT:", round(ATT_est, 2)))
+print(paste("Standard Error:", round(ATT_se, 2)))
+print(paste("95% CI: [", round(ci_lower95, 3), ",", round(ci_upper95, 3), "]"))
+print(paste("99% CI: [", round(ci_lower99, 3), ",", round(ci_upper99, 3), "]"))
+```
+
+### Model H1: Rosenbaum Bounds Sensitivity Analysis
+
+```{r}
+# Run Sensitivity Analysis on Durability (Days of Peace)
+#install.packages("rbounds")
+library(rbounds)
+
+# Obtain indexes for matched treatment and control units
+treated_indices <- m_out_H1$index.treated
+control_indices <- m_out_H1$index.control
+
+# Extract 'Days of Peace' for both groups
+days_Tr <- as.numeric(df_clean_H1$days_of_peace[m_out_H1$index.treated])
+days_Co <- as.numeric(df_clean_H1$days_of_peace[m_out_H1$index.control])
+
+# P-Value
+psens_H1A <- psens(x = days_Tr, 
+                   y = days_Co, 
+                   Gamma = 3, # We check up to a "tripling" of the odds of hidden bias
+                   GammaInc = 0.5) # We move in steps of 0.5
+# The probability of assignment to treatment under hidden bias Gamma
+# For Upper Bound (worst case), we assume bias helps the observed effect
+
+# Hodges-Lehmann Estimate (non-parametric)
+hlsens_H1A <- hlsens(x = days_Tr, 
+                   y = days_Co, 
+                   pr = 0.5,
+                   Gamma = 10, 
+                   GammaInc = 1) 
+psens_H1A
+# result is only "marginally significant" (p=0.06) assuming no hidden bias
+# statistical significance disappears with even a tiny amount of hidden bias
+hlsens_H1A
+# magnitude of the effect point estimate is quite robust
+#it would take a massive amount of unobserved bias (Gamma = 7) to reduce the estimated effect to zero
+# even if unobserved factors caused massive selection bias, the underlying signal still suggests a positive effect on duration
+
+```
+
+```{r}
+# Run Sensitivity Analysis on Durability (Peace Ended)
+
+# Obtain indexes for matched treatment and control units
+treated_indices <- m_out_H1$index.treated
+control_indices <- m_out_H1$index.control
+
+# 2. Extract 'Peace Ended' for both groups
+pc_Tr <- as.numeric(df_clean_H1$pc_nd[m_out_H1$index.treated])
+pc_Co <- as.numeric(df_clean_H1$pc_nd[m_out_H1$index.control])
+
+dis_T1_C0 <- sum(pc_Tr == 1 & pc_Co == 0)
+dis_T0_C1 <- sum(pc_Tr == 0 & pc_Co == 1)
+
+cat("Discordant Pairs (Treat=1, Cont=0):", dis_T1_C0, "\n")
+cat("Discordant Pairs (Treat=0, Cont=1):", dis_T0_C1, "\n")
+
+# Use binarysens with the counts
+# Gamma 3, step 0.1
+binarysens(dis_T1_C0, dis_T0_C1, Gamma=3, GammaInc=0.5)
+
+# underpowered due to small number of discordant pairs
+
+```
+
+### H1: Robustness check
+
+```{r, Model R1: Data Preparation}
+# ============== Remove NAs from ALL necessary variables==================
+
+# Specify variables of interest
+pretreatment_covariates <- c("con_dur", "con_int", "con_iss", "war_par", "gdp", "dem", "hum_rig", "fem_com", "lef_ide", "fem_leg", "start_date_num")
+treatnent_var <- c("fem_sig")
+outcome_vars <- c("days_of_peace", "pc_nd")
+
+# additional covariates for matching (used as controls by Krause et al.)
+add_covariates <- c("pow_sha", "quo", "un_pea_con") 
+
+cleaning_vars <- c(treatnent_var, outcome_vars, pretreatment_covariates, add_covariates)
+
+# Check which columns contain missing values
+colSums(is.na(data[, cleaning_vars])) 
+
+# Clean the data to enable genetic matching (cannot have NAs)
+df_clean_rb1 <- na.omit(data[, c("cas_id", cleaning_vars)])
+df_clean_rb1
+
+# Check for dropped units
+cat("Number of control/treatment units in sample (before cleaning):")
+table(data$fem_sig)
+
+cat("Number of control/treatment units in sample (after cleaning):")
+table(df_clean_rb1$fem_sig)
+```
+
+```{r, Model R1: Genetic Matching}
+set.seed(123)
+# ============ DEFINE MATCHING OBJECTS ================
+
+# Treatment 
+Tr <- df_clean_rb1$fem_sig
+
+# Matching Matrix (X)
+matching_vars <- c(pretreatment_covariates, add_covariates) #include additional covariates
+X <- df_clean_rb1[, matching_vars]
+
+
+# PREPARE CALIPER (For start_date_num)
+desired_window_days <- 180 #90 causes treatment units to be dropped
+sd_date <- sd(df_clean_rb1$start_date_num)
+caliper_value <- desired_window_days / sd_date
+
+# Create Caliper Vector
+# We need a vector of Infs matching the number of columns in X
+caliper_vec <- rep(Inf, ncol(X))
+
+# Apply restriction ONLY to the date column
+date_index <- which(colnames(X) == "start_date_num")
+caliper_vec[date_index] <- caliper_value
+
+# ================ RUN GENMATCH ===============
+genout_rb1 <- GenMatch(Tr = Tr, X = X, BalanceMatrix = X,
+                   caliper = caliper_vec,
+                   estimand = "ATT", pop.size = 5000, 
+                   print.level = 0)
+
+# ================ RUN MATCH ===================
+m_out_rb1 <- Match(Tr = Tr, X = X, Weight.matrix = genout_rb1, 
+               caliper = caliper_vec, 
+               estimand = "ATT")
+
+# ===== Report Summary of Matching Results ======
+# Count how many times each treated unit appears in the match list
+matches_per_treated <- table(m_out_rb1$index.treated)
+# Check the distribution (e.g., how many got 1 match, how many got 2, etc.)
+table(matches_per_treated)
+
+# Total treated units in original data
+total_treated <- sum(Tr)
+
+# Total treated units that successfully found a match
+matched_treated <- length(unique(m_out_rb1$index.treated))
+
+cat("Original Treated:", total_treated, "\n")
+cat("Matched Treated: ", matched_treated, "\n")
+cat("Dropped:         ", total_treated - matched_treated, "\n")
+```
+
+```{r, Model R1: Genetic Matching Results}
+# ===== Report Balance and Lowest P-Value ======
+set.seed(123)
+# treatment indicator is the dependent variable, check balance for all covariates
+mb_formula_rb1 <- fem_sig ~ con_dur + con_int + con_iss +  war_par + gdp + dem + hum_rig + fem_leg + fem_com + lef_ide + start_date_num + pow_sha + quo + un_pea_con
+
+MatchBalance(mb_formula_rb1, data = df_clean_rb1, match.out = m_out_rb1, nboots = 500)
+```
+
+```{r, Model R1: Love Plots}
+#install.packages("cobalt")
+library(cobalt)
+
+love.plot(mb_formula_rb1, 
+          data = df_clean_rb1, 
+          weights = m_out_rb1, # Use the match object as the source of weights
+          binary = "std",
+          thresholds = c(m = .25),
+          alpha = 0.7,
+          title = "Covariate Balance (SMD)",
+          grid = TRUE)
+
+love.plot(mb_formula_rb1, 
+          data = df_clean_rb1, 
+          weights = m_out_rb1, # Use the match object as the source of weights
+          stats = "ks.statistics", # Change to KS statistics
+          binary = "std",
+          thresholds = c(ks = 0.1), 
+          alpha = 0.7,
+          grid = TRUE,
+          title = "Covariate Balance (KS Statistics)")
+```
+
+```{r, Model R1: Check Balance Summary}
+bal.tab(mb_formula_rb1, 
+        data = df_clean_rb1, 
+        weights = m_out_rb1, # Use the match object as the source of weights
+        estimand = "ATT",
+        binary = "std",      # <--- Forces binary vars to use SMD
+        continuous = "std",  # <--- Forces continuous vars (default) to use SMD
+        un = TRUE,
+        stats = c("m", "v", "ks"),   # Mean diffs, Variance ratios, KS stats
+        thresholds = c(m = 0.25, ks = 0.1))
+```
+
+```{r, Model R1: MatchBalance p-values}
+set.seed(123)
+# --- Call Function ---
+balance_table_rb1 <- get_balance_table(
+  formula = mb_formula_rb1, 
+  data = df_clean_rb1, 
+  match_out = m_out_rb1, 
+  nboots = 500
+)
+
+balance_table_rb1
+```
+
+#### H1 vs R1: Comparison of Matching Results
+
+```{r, Robustness Check H1 vs. R1: Compare Matching Results}
+
+matched_data_H1 <- rbind(
+  df_clean_H1[m_out_H1$index.treated, ],
+  df_clean_H1[m_out_H1$index.control, ]
+)
+n_pairs <- length(m_out_H1$index.treated)
+matched_data_H1$pair_id <- c(1:n_pairs, 1:n_pairs)
+
+matched_data_rb1 <- rbind(
+  df_clean_rb1[m_out_rb1$index.treated, ],
+  df_clean_rb1[m_out_rb1$index.control, ]
+)
+n_pairs <- length(m_out_rb1$index.treated)
+matched_data_rb1$pair_id <- c(1:n_pairs, 1:n_pairs)
+
+matches <- cbind(Pair_ID = matched_data_H1$pair_id, 
+                 Treated = matched_data_H1$cas_id[matched_data_H1$fem_sig == 1], 
+                 ModelH1_Matches = matched_data_H1$cas_id[matched_data_H1$fem_sig == 0], 
+                 ModelR1_Matches = matched_data_rb1$cas_id[matched_data_rb1$fem_sig == 0])
+matches[1:6, ]
+
+# Compare outcome observations of matched units
+matchcomp_days <- cbind(Pair_ID = matched_data_H1$pair_id,
+                        cas_id = matched_data_H1$cas_id,
+                        fem_sig = matched_data_H1$fem_sig,
+                        days_of_peace_H1 = matched_data_H1$days_of_peace,
+                        days_of_peace_rb1 = matched_data_rb1$days_of_peace)
+matchcomp_pc <- cbind(Pair_ID = matched_data_H1$pair_id,
+                      cas_id = matched_data_H1$cas_id,
+                      fem_sig = matched_data_H1$fem_sig,
+                      pc_nd_H1 = matched_data_H1$pc_nd,
+                      pc_nd_rb1 = matched_data_rb1$pc_nd)
+matchcomp_days
+matchcomp_pc
+```
+
+#### H1 vs R1: Comparison of Treatment Effect Estimates
+
+```{r, Model R1A: Treatment effect estimate (days_of_peace)}
+
+# ======== Run Match() with outcome variable =======
+
+# Outcome
+Y  <- df_clean_rb1$days_of_peace
+m_out_rb1A <- Match(Y = Y, Tr = Tr, X = X, Weight.matrix = genout_rb1, 
+               caliper = caliper_vec, 
+               estimand = "ATT")
+
+# ===== Estimate Treatment Effect, SE, and CI ======
+
+summary(m_out_rb1A)
+
+ATT_est <- m_out_rb1A$est
+ATT_se <- m_out_rb1A$se
+
+#----- Get Confidence Intervals ------
+# CI bounds given by point estimate +/- margin of error
+# CV for 95% interval is 1.96
+ci_lower95 <- ATT_est - 1.96 * ATT_se
+ci_upper95 <- ATT_est + 1.96 * ATT_se
+# CV for 99% interval is 2.576
+ci_lower99 <- ATT_est - 2.576 * ATT_se
+ci_upper99 <- ATT_est + 2.576 * ATT_se
+
+print(paste("Estimated ATT:", round(ATT_est, 4)))
+print(paste("Standard Error:", round(ATT_se, 4)))
+print(paste("95% CI: [", round(ci_lower95, 3), ",", round(ci_upper95, 3), "]"))
+print(paste("99% CI: [", round(ci_lower99, 3), ",", round(ci_upper99, 3), "]"))
+```
+
+```{r, Model R1B: Treatment effect estimate (pc_nd)}
+
+# ======== Run Match() with outcome variable =======
+# Outcome
+Y  <- df_clean_rb1$pc_nd
+m_out_rb1B <- Match(Y = Y, Tr = Tr, X = X, Weight.matrix = genout_rb1, 
+               caliper = caliper_vec, 
+               estimand = "ATT")
+
+# ===== Estimate Treatment Effect, SE, and CI ====
+
+summary(m_out_rb1B)
+
+ATT_est <- m_out_rb1B$est
+ATT_se <- m_out_rb1B$se
+
+#----- Get Confidence Intervals ------
+# CI bounds given by point estimate +/- margin of error
+# CV for 95% interval is 1.96
+ci_lower95 <- ATT_est - 1.96 * ATT_se
+ci_upper95 <- ATT_est + 1.96 * ATT_se
+# CV for 99% interval is 2.576
+ci_lower99 <- ATT_est - 2.576 * ATT_se
+ci_upper99 <- ATT_est + 2.576 * ATT_se
+
+print(paste("Estimated ATT:", round(ATT_est, 4)))
+print(paste("Standard Error:", round(ATT_se, 4)))
+print(paste("95% CI: [", round(ci_lower95, 3), ",", round(ci_upper95, 3), "]"))
+print(paste("99% CI: [", round(ci_lower99, 3), ",", round(ci_upper99, 3), "]"))
+```
+
+```{r, Robustness Check H1 vs. R1: Compare Estimates}
+print ("H1A vs. R1A")
+summary(m_out_H1A)
+summary(m_out_rb1A)
+print ("H1B vs. R1B")
+summary(m_out_H1B)
+summary(m_out_rb1B)
+```
+
+### Hypothesis 1: Survival Analysis
+
+```{r}
+#install.packages("survival", "survminer")
+
+library(survival)
+library(survminer)
+# 1. Extract indices from the Match object
+# index.treated contains the row numbers of treated units
+# index.control contains the row numbers of the matched control units
+matches_tr <- df_clean_H1[m_out_H1$index.treated, ]
+matches_co <- df_clean_H1[m_out_H1$index.control, ]
+
+# 2. Combine them into a new matched dataframe
+matched_data <- rbind(matches_tr, matches_co)
+
+# 3. Create a "pair_id" to handle clustering
+# This helps the model understand which treated unit goes with which control unit
+matched_data$pair_id <- rep(1:length(m_out_H1$index.treated), 2)
+```
+
+```{r}
+# Convert the tibble to a standard data frame
+matched_data <- as.data.frame(matched_data)
+
+matched_data$fem_sig <- as.factor(matched_data$fem_sig)
+
+# 3. Fit the model with the Surv() call INSIDE the formula
+# Do not use an external 's_obj'. Put the variables directly here.
+s_fit <- survfit(Surv(days_of_peace, pc_nd) ~ fem_sig, data = matched_data)
+
+# Kaplan-Meier Curve
+ggsurvplot(
+  s_fit,
+  data = matched_data,
+  pval = TRUE,
+  conf.int = TRUE, 
+  palette = c("#E7B800", "#2E9FDF"),
+  legend.labs = c("Control", "Treated"),
+  title = "Effect of Fem_Sig on Durability of Peace",
+  xlab = "Days of Peace",
+  ylab = "Survival Probability"
+)
+
+# Treated curve (Blue) stays nearly flat at the top (indicating high survival/peace duration), # Control curve (Yellow) drops steeply
+```
+
+```{r}
+# Log-Rank Test
+survdiff(Surv(days_of_peace, pc_nd) ~ fem_sig, data = matched_data)
+
+# Control Group (No Females): observe 4 peace failures, but expected is 1.94. Peace collapsed twice as often as expected.
+
+#Treated Group (Females): observe only 1 peace failure, but expected 3.06. Peace collapsed much less often than expected.
+```
+
+```{r}
+# Fit the Cox model
+# We cluster by 'pair_id' because the treated and control units are linked by the match
+cox_model <- coxph(Surv(days_of_peace, pc_nd) ~ fem_sig, 
+                   data = matched_data, 
+                   cluster = pair_id) 
+
+# View the results
+summary(cox_model)
+
+# The presence of female signatories is associated with a reduced risk of peace failure.
+# Hazard ratio: 0.1485: Including female signatories reduces the risk of the peace agreement collapsing by approximately 85% (1 - 0.1485 = 0.8515)
+
+# p = 0.019 (statistically significant results according to the cox model)
+
+```
+
+```{r}
+# ===== Check validity of model ======
+# Test for Proportional Hazards assumption
+test_ph <- cox.zph(cox_model)
+print(test_ph)
+# Schoenfeld Residuals test: correlation between time and the residuals
+# Null Hyp: hazards are proportional and effect is constant
+# large p value indicates no evidence that assumptions are violated
+
+
+# Plot the Schoenfeld residuals
+ggcoxzph(test_ph)
+
+# check that effect of the treatment is constant over time
+# Effect size remains relatively stable over time
+
+```
+
+#### sensmaker Sensitivity Test for Survival Analysis
+
+```{r}
+library(sensemakr)
+# 1. Fit a simple linear model on the matched data
+# (Regressing Outcome ~ Treatment)
+days_model <- lm(days_of_peace ~ fem_sig, data = df_clean_H1)
+
+# 2. Run Sensemakr
+# Checks how strong hidden bias must be to explain away the effect size
+sensitivity <- sensemakr(model = days_model, 
+                         treatment = "fem_sig",
+                         kd = 1:3) # Check bias 1x, 2x, 3x as strong
+
+# 3. Plot and Summary
+plot(sensitivity)
+summary(sensitivity)
+```
+
+```{r}
+library(sensemakr)
+# 1. Fit a simple linear model on the matched data
+# (Regressing Outcome ~ Treatment)
+pc_model <- lm(pc_nd ~ fem_sig, data = df_clean_H1)
+
+# 2. Run Sensemakr
+# Checks how strong hidden bias must be to explain away the effect size
+sensitivity <- sensemakr(model = pc_model, 
+                         treatment = "fem_sig",
+                         kd = 1:3) # Check bias 1x, 2x, 3x as strong
+
+# 3. Plot and Summary
+plot(sensitivity)
+summary(sensitivity)
+```
+
+## Hypothesis 2: Women participation and quality of peace agreement (content)
+
+```{r, Model H2: Data Preparation}
+
+# ============ Remove NAs from ALL necessary variables =============
+
+treatnent_var <- c("fem_sig")
+outcome_vars <- c("cpa", "civ_soc")
+pretreatment_covariates <- c("con_dur", "con_int", "con_iss", "war_par", "gdp", "dem", "hum_rig", "fem_com", "lef_ide", "fem_leg", "start_date_num") 
+
+cleaning_vars <- c(treatnent_var, outcome_vars, pretreatment_covariates)
+
+# Check which columns contain missing values
+colSums(is.na(data[, cleaning_vars])) 
+
+# Clean the data to enable genetic matching (cannot have NAs)
+df_clean_H2 <- na.omit(data[, c("cas_id", cleaning_vars)])
+df_clean_H2
+
+#Check how many rows have been dropped
+cat("Number of control/treatment units in sample (before cleaning):")
+table(data$fem_sig)
+
+cat("Number of control/treatment units in sample (after cleaning):")
+table(df_clean_H2$fem_sig)
+```
+
+```{r, Model H2: Genetic Matching}
+set.seed(123)
+
+# ============== DEFINE MATCHING OBJECTS =============
+# Treatment 
+Tr <- df_clean_H2$fem_sig
+
+# Matching Matrix (X)
+matching_vars <- pretreatment_covariates
+X <- df_clean_H2[, matching_vars]
+# do not include outcomes
+
+# ============= RUN GENMATCH ===============
+
+genout_H2 <- GenMatch(Tr = Tr, X = X, BalanceMatrix = X, 
+                   estimand = "ATT", pop.size = 5000, 
+                   replace=FALSE,
+                   print.level = 0)
+
+# ============= RUN MATCH ===============
+
+m_out_H2 <- Match(Tr = Tr, X = X, Weight.matrix = genout_H2, 
+                  estimand = "ATT",
+                  replace=FALSE)
+
+
+# ===== Report on matching summary ======
+
+# Count how many times each treated unit appears in the match list
+matches_per_treated <- table(m_out_H2$index.treated)
+# Check the distribution (e.g., how many got 1 match, how many got 2, etc.)
+table(matches_per_treated)
+
+# Total treated units in original data
+total_treated <- sum(Tr)
+
+# Total treated units that successfully found a match
+matched_treated <- length(unique(m_out_H2$index.treated)) #all treated units have been matched
+
+cat("Original Treated:", total_treated, "\n")
+cat("Matched Treated: ", matched_treated, "\n")
+cat("Dropped:         ", total_treated - matched_treated, "\n")
+
+```
+
+```{r, Model H2: MatchBalance Results}
+
+# ===== Report Balance and Lowest P-Value ======
+set.seed(123)
+# treatment indicator is the dependent variable, check balance for all covariates
+mb_formula_H2 <- fem_sig ~ con_dur + con_int + con_iss +  war_par + gdp + dem + hum_rig + fem_leg + fem_com + lef_ide + start_date_num
+
+MatchBalance(mb_formula_H2, data = df_clean_H2, match.out = m_out_H2, nboots = 500)
+```
+
+```{r, Model H2: Love Plots}
+
+#install.packages("cobalt")
+library(cobalt)
+
+love.plot(mb_formula_H2, 
+          data = df_clean_H2, 
+          weights = m_out_H2, # Use the match object as the source of weights
+          binary = "std",
+          thresholds = c(m = .25),
+          alpha = 0.7,
+          title = "H2 (SMD)",
+          grid = TRUE)
+
+love.plot(mb_formula_H2, 
+          data = df_clean_H2, 
+          weights = m_out_H2, # Use the match object as the source of weights
+          stats = "ks.statistics", # Change to KS statistics
+          binary = "std",
+          thresholds = c(ks = 0.1), 
+          alpha = 0.7,
+          grid = TRUE,
+          title = "H2 (KS)")
+```
+
+```{r, Model H2: Check Balance Summary}
+bal.tab(mb_formula_H2, 
+        data = df_clean_H2, 
+        weights = m_out_H2, # Use the match object as the source of weights
+        estimand = "ATT",
+        binary = "std",      # <--- Forces binary vars to use SMD
+        continuous = "std",  # <--- Forces continuous vars (default) to use SMD
+        un = TRUE,
+        stats = c("m", "v", "ks"),   # Mean diffs, Variance ratios, KS stats
+        thresholds = c(m = 0.25, ks = 0.1))
+```
+
+```{r, Model H2: MatchBalance p-values}
+set.seed(123)
+# --- Call Function ---
+balance_table_H2 <- get_balance_table(
+  formula = mb_formula_H2, 
+  data = df_clean_H2, 
+  match_out = m_out_H2, 
+  nboots = 500
+)
+
+balance_table_H2
+```
+
+### Hypothesis 2A: fem_sig on cpa
+
+```{r, Model H2A: Treatment effect estimate (cpa)}
+set.seed(123)
+
+# ========== Run Match() with outcome variable =======
+
+Y  <- df_clean_H2$cpa # Outcome
+m_out_H2A <- Match(Y = Y, Tr = Tr, X = X, Weight.matrix = genout_H2, estimand = "ATT")
+
+# ===== Estimate Treatment Effect, SE, and CI ======
+summary(m_out_H2A)
+
+ATT_est <- m_out_H2A$est
+ATT_se <- m_out_H2A$se
+
+#----- Get Confidence Intervals ------
+# CI bounds given by point estimate +/- margin of error
+# CV for 95% interval is 1.96
+ci_lower95 <- ATT_est - 1.96 * ATT_se
+ci_upper95 <- ATT_est + 1.96 * ATT_se
+# CV for 99% interval is 2.576
+ci_lower99 <- ATT_est - 2.576 * ATT_se
+ci_upper99 <- ATT_est + 2.576 * ATT_se
+
+print(paste("Estimated ATT:", round(ATT_est, 4)))
+print(paste("Standard Error:", round(ATT_se, 4)))
+print(paste("95% CI: [", round(ci_lower95, 3), ",", round(ci_upper95, 3), "]"))
+print(paste("99% CI: [", round(ci_lower99, 3), ",", round(ci_upper99, 3), "]"))
+```
+
+### Hypothesis 2B: fem_sig on civ_soc
+
+```{r, Model H2A: Treatment effect estimate (civ_soc)}
+
+set.seed(123)
+# ========== Run Match() with outcome variable =======
+
+Y  <- df_clean_H2$civ_soc # Outcome
+m_out_H2B <- Match(Y = Y, Tr = Tr, X = X, Weight.matrix = genout_H2, estimand = "ATT")
+
+
+# ===== Estimate Treatment Effect, SE, and CI ======
+summary(m_out_H2B)
+
+ATT_est <- m_out_H2B$est
+ATT_se <- m_out_H2B$se
+
+#----- Get Confidence Intervals ------
+# CI bounds given by point estimate +/- margin of error
+# CV for 95% interval is 1.96
+ci_lower95 <- ATT_est - 1.96 * ATT_se
+ci_upper95 <- ATT_est + 1.96 * ATT_se
+# CV for 99% interval is 2.576
+ci_lower99 <- ATT_est - 2.576 * ATT_se
+ci_upper99 <- ATT_est + 2.576 * ATT_se
+
+print(paste("Estimated ATT:", round(ATT_est, 2)))
+print(paste("Standard Error:", round(ATT_se, 2)))
+print(paste("95% CI: [", round(ci_lower95, 3), ",", round(ci_upper95, 3), "]"))
+print(paste("99% CI: [", round(ci_lower99, 3), ",", round(ci_upper99, 3), "]"))
+
+```
+
+### Model H2: Rosenbaum Bounds Sensitivity Analysis
+
+```{r}
+# Run Sensitivity Analysis on Agreement Quality (cpa)
+
+# Obtain indexes for matched treatment and control units
+treated_indices <- m_out_H2$index.treated
+control_indices <- m_out_H2$index.control
+
+# 2. Extract 'Peace Ended' for both groups
+cpa_Tr <- as.numeric(df_clean_H2$cpa[m_out_H2$index.treated])
+cpa_Co <- as.numeric(df_clean_H2$cpa[m_out_H2$index.control])
+
+dis_T1_C0 <- sum(cpa_Tr == 1 & cpa_Co == 0)
+dis_T0_C1 <- sum(cpa_Tr == 0 & cpa_Co == 1)
+
+cat("Discordant Pairs (Treat=1, Cont=0):", dis_T1_C0, "\n")
+cat("Discordant Pairs (Treat=0, Cont=1):", dis_T0_C1, "\n")
+
+# Use binarysens with the counts
+# Gamma 3, step 0.1
+binarysens(dis_T1_C0, dis_T0_C1, Gamma=3, GammaInc=0.5)
+
+# underpowered due to small number of discordant pairs
+# many matches and small sample size
+```
+
+```{r}
+# Run Sensitivity Analysis on Agreement Quality (civ_soc)
+
+# Obtain indexes for matched treatment and control units
+treated_indices <- m_out_H2$index.treated
+control_indices <- m_out_H2$index.control
+
+# 2. Extract 'Peace Ended' for both groups
+civ_soc_Tr <- as.numeric(df_clean_H2$civ_soc[m_out_H2$index.treated])
+civ_soc_Co <- as.numeric(df_clean_H2$civ_soc[m_out_H2$index.control])
+
+dis_T1_C0 <- sum(civ_soc_Tr == 1 & civ_soc_Co == 0)
+dis_T0_C1 <- sum(civ_soc_Tr == 0 & civ_soc_Co == 1)
+
+cat("Discordant Pairs (Treat=1, Cont=0):", dis_T1_C0, "\n")
+cat("Discordant Pairs (Treat=0, Cont=1):", dis_T0_C1, "\n")
+
+# Use binarysens with the counts
+# Gamma 3, step 0.1
+binarysens(dis_T1_C0, dis_T0_C1, Gamma=3, GammaInc=0.5)
+
+# underpowered due to small number of discordant pairs
+# many matches and small sample size
+```
+
+### Robustness Check
+
+```{r, Model R2: Data Preparation}
+# ============ Remove NAs from ALL necessary variables =============
+
+# Check which columns contain missing values
+colSums(is.na(data[, cleaning_vars])) 
+
+# Clean the data to enable genetic matching (cannot have NAs)
+pretreatment_covariates <- c("con_dur", "con_int", "con_iss", "war_par", "gdp", "dem", "hum_rig", "fem_com", "lef_ide", "fem_leg", "start_date_num")
+treatnent_var <- c("fem_sig")
+outcome_vars <- c("cpa", "civ_soc")
+
+add_covariates <- c("pow_sha", "quo", "un_pea_con") # additional covariates
+
+# This list includes Y, Tr, and X. We use it ONLY for na.omit.
+cleaning_vars <- c(treatnent_var, outcome_vars, pretreatment_covariates, add_covariates)
+
+df_clean_rb2 <- na.omit(data[, c("cas_id", cleaning_vars)])
+df_clean_rb2
+
+# Check how many rows have been dropped
+cat("Number of control/treatment units in sample (before cleaning):")
+table(data$fem_sig)
+cat("Number of control/treatment units in sample (after cleaning):")
+table(df_clean_rb2$fem_sig)
+
+```
+
+```{r, Model R2: Genetic Matching}
+# ========== DEFINE MATCHING OBJECTS ===============
+
+set.seed(123)
+
+# Treatment 
+Tr <- df_clean_rb2$fem_sig
+
+# Matching Matrix (X)
+matching_vars <- c(pretreatment_covariates, add_covariates) # include additional covariates
+X <- df_clean_rb2[, matching_vars]
+
+# =========== RUN GENMATCH =================
+
+genout_rb2 <- GenMatch(Tr = Tr, X = X, BalanceMatrix = X,
+                   replace=FALSE, 
+                   estimand = "ATT", pop.size = 5000, 
+                   print.level = 0)
+
+# =============== RUN MATCH ===============
+
+m_out_rb2 <- Match(Tr = Tr, X = X, Weight.matrix = genout_rb2, estimand = "ATT", replace=FALSE)
+
+
+# ========== Report on matching summary =========
+# Count how many times each treated unit appears in the match list
+matches_per_treated <- table(m_out_rb2 $index.treated)
+# Check the distribution (e.g., how many got 1 match, how many got 2, etc.)
+table(matches_per_treated)
+
+# Total treated units in original data
+total_treated <- sum(Tr)
+
+# Total treated units that successfully found a match
+matched_treated <- length(unique(m_out_rb2 $index.treated)) #all treated units have been matched
+
+cat("Original Treated:", total_treated, "\n")
+cat("Matched Treated: ", matched_treated, "\n")
+cat("Dropped:         ", total_treated - matched_treated, "\n")
+
+
+```
+
+```{r, Model R2: MatchBalance()}
+set.seed(123)
+# ===== Report Balance and Lowest P-Value ======
+
+# treatment indicator is the dependent variable, check balance for all covariates
+mb_formula_rb2 <- fem_sig ~ con_dur + con_int + con_iss +  war_par + gdp + dem + hum_rig + fem_leg + fem_com + lef_ide + pow_sha + quo + un_pea_con + start_date_num
+
+MatchBalance(mb_formula_rb2, data = df_clean_rb2, match.out = m_out_rb2, nboots = 500)
+```
+
+#### H2 vs R2: Comparison of Matching Results
+
+```{r, Model R2: Love Plots}
+
+#install.packages("cobalt")
+library(cobalt)
+
+love.plot(mb_formula_rb2, 
+          data = df_clean_rb2, 
+          weights = m_out_rb2, # Use the match object as the source of weights
+          binary = "std",
+          thresholds = c(m = .25),
+          alpha = 0.7,
+          title = "R2 (SMD)",
+          grid = TRUE)
+
+love.plot(mb_formula_rb2, 
+          data = df_clean_rb2, 
+          weights = m_out_rb2, # Use the match object as the source of weights
+          stats = "ks.statistics", # Change to KS statistics
+          binary = "std",
+          thresholds = c(ks = 0.1), 
+          alpha = 0.7,
+          grid = TRUE,
+          title = "R2 (KS)")
+```
+
+```{r, Model R2: Check Balance Summary}
+bal.tab(mb_formula_rb2, 
+        data = df_clean_rb2, 
+        weights = m_out_rb2, # Use the match object as the source of weights
+        estimand = "ATT",
+        binary = "std",      # <--- Forces binary vars to use SMD
+        continuous = "std",  # <--- Forces continuous vars (default) to use SMD
+        un = TRUE,
+        stats = c("m", "v", "ks"),   # Mean diffs, Variance ratios, KS stats
+        thresholds = c(m = 0.25, ks = 0.1))
+```
+
+```{r, Model R2: MatchBalance p-values}
+set.seed(123)
+# --- Call Function ---
+balance_table_rb2 <- get_balance_table(
+  formula = mb_formula_rb2, 
+  data = df_clean_rb2, 
+  match_out = m_out_rb2, 
+  nboots = 500
+)
+
+balance_table_rb2
+```
+
+```{r, Model H2 vs R2: Compare Matching Results}
+matched_data_H2 <- rbind(
+  df_clean_H2[m_out_H2$index.treated, ],
+  df_clean_H2[m_out_H2$index.control, ]
+)
+n_pairs <- length(m_out_H2$index.treated)
+matched_data_H2$pair_id <- c(1:n_pairs, 1:n_pairs)
+
+matched_data_rb2 <- rbind(
+  df_clean_rb2[m_out_rb2$index.treated, ],
+  df_clean_rb2[m_out_rb2$index.control, ]
+)
+n_pairs <- length(m_out_rb2$index.treated)
+matched_data_rb2$pair_id <- c(1:n_pairs, 1:n_pairs)
+
+matches <- cbind(Pair_ID = matched_data_H2$pair_id, 
+                 Treated = matched_data_H2$cas_id[matched_data_H2$fem_sig == 1], 
+                 ModelH2_Matches = matched_data_H2$cas_id[matched_data_H2$fem_sig == 0], 
+                 ModelR2_Matches = matched_data_rb2$cas_id[matched_data_rb2$fem_sig == 0])
+matches[1:6, ]
+
+# Compare outcome observations of matched units
+matchcomp_cpa <- cbind(Pair_ID = matched_data_H2$pair_id,
+                        cas_id = matched_data_H2$cas_id,
+                        fem_sig = matched_data_H2$fem_sig,
+                        cpa_H2 = matched_data_H2$cpa,
+                        cpa_rb2 = matched_data_rb2$cpa)
+matchcomp_civ_soc <- cbind(Pair_ID = matched_data_H2$pair_id,
+                      cas_id = matched_data_H2$cas_id,
+                      fem_sig = matched_data_H2$fem_sig,
+                      civ_soc_H2 = matched_data_H2$civ_soc,
+                      civ_soc_rb2 = matched_data_rb2$civ_soc)
+matchcomp_cpa
+matchcomp_civ_soc
+```
+
+#### H2 vs R2: Comparison of Treatment Effect Estimates
+
+```{r, Model R2: Treatment effect estimate (cpa)}
+
+# ========== Run Match() with outome variable (cpa) ==============
+set.seed(123)
+# Outcome
+Y  <- df_clean_rb2$cpa
+m_out_rb2A <- Match(Y = Y, Tr = Tr, X = X, Weight.matrix = genout_rb2, estimand = "ATT", replace = FALSE)
+
+# ===== Estimate Treatment Effect, SE, and CI ======
+
+summary(m_out_rb2A)
+
+ATT_est <- m_out_rb2A$est
+ATT_se <- 0.20412#m_out_rb2A$se
+
+#----- Get Confidence Intervals ------
+# CI bounds given by point estimate +/- margin of error
+# CV for 95% interval is 1.96
+ci_lower95 <- ATT_est - 1.96 * ATT_se
+ci_upper95 <- ATT_est + 1.96 * ATT_se
+# CV for 99% interval is 2.576
+ci_lower99 <- ATT_est - 2.576 * ATT_se
+ci_upper99 <- ATT_est + 2.576 * ATT_se
+
+print(paste("Estimated ATT:", round(ATT_est, 2)))
+print(paste("Standard Error:", round(ATT_se, 2)))
+print(paste("95% CI: [", round(ci_lower95, 3), ",", round(ci_upper95, 3), "]"))
+print(paste("99% CI: [", round(ci_lower99, 3), ",", round(ci_upper99, 3), "]"))
+```
+
+```{r, Model R2: Treatment effect estimate (civ_soc)}
+set.seed(123)
+# ========== Run Match() with outome variable (civ_soc) ==============
+# Outcome
+Y  <- df_clean_rb2$civ_soc
+m_out_rb2B <- Match(Y = Y, Tr = Tr, X = X, Weight.matrix = genout_rb2, estimand = "ATT", replace = FALSE)
+
+# ===== Estimate Treatment Effect, SE, and CI ======
+summary(m_out_rb2B)
+
+ATT_est <- m_out_rb2B$est
+ATT_se <- 0.15215 #m_out_rb2B$se
+
+#----- Get Confidence Intervals ------
+# CI bounds given by point estimate +/- margin of error
+# CV for 95% interval is 1.96
+ci_lower95 <- ATT_est - 1.96 * ATT_se
+ci_upper95 <- ATT_est + 1.96 * ATT_se
+# CV for 99% interval is 2.576
+ci_lower99 <- ATT_est - 2.576 * ATT_se
+ci_upper99 <- ATT_est + 2.576 * ATT_se
+
+print(paste("Estimated ATT:", round(ATT_est, 3)))
+print(paste("Standard Error:", round(ATT_se, 3)))
+print(paste("95% CI: [", round(ci_lower95, 3), ",", round(ci_upper95, 3), "]"))
+print(paste("99% CI: [", round(ci_lower99, 3), ",", round(ci_upper99, 3), "]"))
+```
+
+```{r, Robustness Check H2 vs. R2: Compare Estimates}
+print ("H2A vs. R2A")
+summary(m_out_H2A)
+summary(m_out_rb2A)
+print ("H2B vs. R2B")
+summary(m_out_H2B)
+summary(m_out_rb2B)
+```
