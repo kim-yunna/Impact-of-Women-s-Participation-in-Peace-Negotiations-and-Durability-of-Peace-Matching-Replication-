@@ -1,5 +1,6 @@
 ---
 title: "Impact of Women's Participation in Peace Negotiations and Durability of Peace [Matching Replication]"
+output: github_document
 ---
 
 ## Initial Data Preparation
