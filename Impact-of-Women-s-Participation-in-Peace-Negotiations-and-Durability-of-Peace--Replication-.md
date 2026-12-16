@@ -5,7 +5,7 @@ Peace \[Matching Replication\]
 ## Initial Data Preparation
 
 ``` r
-raw_data <- read.csv("https://tinyurl.com/4736xjmw")
+raw_data <- read.csv("data/krause_et_al_data.csv")
 
 library(dplyr)
 ```
